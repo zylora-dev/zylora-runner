@@ -1,0 +1,13 @@
+[project]
+name = "zy-runner"
+version = "0.1.0"
+description = "Zylora function runner — thin runtime inside every deployed container"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = [
+    "uvicorn[standard]>=0.30",
+    "msgpack>=1.0",
+]
+
+[project.scripts]
+zy-runner = "zy_runner.__main__:main"
