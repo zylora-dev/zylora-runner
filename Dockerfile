@@ -5,11 +5,6 @@
 # `python -m zy_runner` (see zy_runner/bootstrap.py), driven by ZY_* env vars.
 FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
 
-# Links the published package to this public repository (so it is public too).
-LABEL org.opencontainers.image.source="https://github.com/zylora-dev/zylora-runner" \
-      org.opencontainers.image.description="Zylora function runner" \
-      org.opencontainers.image.licenses="MIT"
-
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_INPUT=1 \
