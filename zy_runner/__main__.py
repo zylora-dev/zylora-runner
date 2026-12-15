@@ -2,53 +2,46 @@
 
 Usage:
     python -m zy_runner --entry main:embed --port 8080
+    ZY_ENTRY=main:embed ZY_BUNDLE_URL=https://... python -m zy_runner      # Function mode
+
+The HTTP server starts immediately; the function is loaded in a background thread so the
+engine can see ``/healthz`` report ``loading`` / ``failed`` instead of a dead port.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import threading
 
-from zy_runner.server import create_app, load_user_function
+from zy_runner.bootstrap import run_bootstrap
+from zy_runner.server import RunnerState, create_app
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zylora function runner")
     parser.add_argument(
         "--entry",
-        required=True,
-        help="User function entry point in module:function format (e.g. main:embed)",
+        default=os.environ.get("ZY_ENTRY"),
+        help="User function entry point, module:function (default: $ZY_ENTRY)",
     )
     parser.add_argument(
-        "--port",
-        type=int,
-        default=8080,
-        help="Port to listen on (default: 8080)",
+        "--port", type=int, default=int(os.environ.get("ZY_PORT", "8080")), help="Port (default 8080)"
     )
-    parser.add_argument(
-        "--host",
-        default="0.0.0.0",
-        help="Host to bind to (default: 0.0.0.0)",
-    )
+    parser.add_argument("--host", default="0.0.0.0", help="Host to bind to")  # noqa: S104
     args = parser.parse_args()
 
-    # Validate entry point format
-    if ":" not in args.entry:
-        print(f"ERROR: --entry must be module:function, got '{args.entry}'", file=sys.stderr)
-        sys.exit(1)
+    if not args.entry or ":" not in args.entry:
+        print("ERROR: --entry (or ZY_ENTRY) must be module:function", file=sys.stderr)
+        sys.exit(2)
 
-    module_name, func_name = args.entry.rsplit(":", 1)
+    state = RunnerState()
+    threading.Thread(target=run_bootstrap, args=(state, args.entry), daemon=True).start()
 
-    # Add /app to sys.path so user code is importable
-    if "/app" not in sys.path:
-        sys.path.insert(0, "/app")
+    import uvicorn
 
-    user_fn = load_user_function(module_name, func_name)
-
-    import uvicorn  # noqa: E402
-
-    app = create_app(user_fn)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(create_app(state), host=args.host, port=args.port, log_level="info")
 
 
 if __name__ == "__main__":
