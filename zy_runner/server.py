@@ -93,12 +93,65 @@ class RunnerState:
 # ── ASGI application ─────────────────────────────────────────────────────────
 
 
+class _OutputCapture:
+    """Keeps the last bytes the function printed (stdout and stderr) so a failed run can show them.
+
+    Installed once; output still reaches the real streams. A run reads what was written since it
+    started, so concurrent runs may see each other's lines (acceptable for debugging output).
+    """
+
+    LIMIT = 64 * 1024
+
+    def __init__(self) -> None:
+        self._chunks: list[str] = []
+        self._size = 0
+        self.total = 0  # characters ever written, used as a cursor
+
+    def write(self, text: str) -> None:
+        if not text:
+            return
+        self._chunks.append(text)
+        self._size += len(text)
+        self.total += len(text)
+        while self._size > self.LIMIT and len(self._chunks) > 1:
+            self._size -= len(self._chunks.pop(0))
+
+    def since(self, cursor: int) -> str:
+        text = "".join(self._chunks)
+        wanted = self.total - cursor
+        return text[-wanted:] if 0 < wanted <= len(text) else (text if wanted > len(text) else "")
+
+
+class _Tee:
+    def __init__(self, stream: Any, capture: _OutputCapture) -> None:  # noqa: ANN401
+        self._stream = stream
+        self._capture = capture
+
+    def write(self, text: str) -> int:
+        self._capture.write(text)
+        return self._stream.write(text)
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        return getattr(self._stream, name)
+
+
+OUTPUT = _OutputCapture()
+
+
+def _install_capture() -> None:
+    if not isinstance(sys.stdout, _Tee):
+        sys.stdout = _Tee(sys.stdout, OUTPUT)  # type: ignore[assignment]
+    if not isinstance(sys.stderr, _Tee):
+        sys.stderr = _Tee(sys.stderr, OUTPUT)  # type: ignore[assignment]
+
+
 def create_app(
     user_fn: Callable[..., Any] | RunnerState | None,
     token: str | None = None,
     max_body_bytes: int | None = None,
 ) -> Callable[..., Any]:
     """Create the ASGI app. ``user_fn`` may be a callable (already ready) or a RunnerState."""
+    _install_capture()
     if isinstance(user_fn, RunnerState):
         state = user_fn
     else:
@@ -258,6 +311,7 @@ async def _handle_invoke(
     is_async: bool,
 ) -> None:
     start = time.monotonic()
+    cursor = OUTPUT.total
     try:
         if is_async:
             result = await call_user_fn(user_fn, payload)
@@ -265,7 +319,9 @@ async def _handle_invoke(
             result = await asyncio.to_thread(_call_sync, user_fn, payload)
         duration_ms = round((time.monotonic() - start) * 1000, 2)
         try:
-            body = json.dumps({"result": result, "duration_ms": duration_ms}).encode()
+            body = json.dumps(
+                {"result": result, "duration_ms": duration_ms, "logs": OUTPUT.since(cursor)}
+            ).encode()
         except (TypeError, ValueError) as exc:
             await _send_json(
                 send,
@@ -285,6 +341,7 @@ async def _handle_invoke(
                     "function_error",
                     f"{exc.__class__.__name__}: {exc}",
                     traceback=tb,
+                    logs=OUTPUT.since(cursor),
                 ),
                 "duration_ms": round((time.monotonic() - start) * 1000, 2),
             },

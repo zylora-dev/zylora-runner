@@ -247,3 +247,22 @@ def test_bootstrap_installs_zy_pip_packages_file(tmp_path, monkeypatch):
     run_bootstrap(s, "pk:f")
     assert s.status == "failed" and "pip install failed" in s.error
     assert (tmp_path / "req.txt").read_text().startswith("definitely-not-a-real-package")
+
+
+def test_printed_output_is_returned_with_errors_and_results():
+    def noisy(p):
+        print("loading weights")
+        if p.get("fail"):
+            raise RuntimeError("bad")
+        return {"ok": True}
+
+    app = create_app(noisy)
+    status, data = run(call(app, "POST", "/invoke", b'{"fail": true}'))
+    body = json.loads(data)
+    assert status == 500
+    assert "loading weights" in body["error"]["logs"]
+    status, data = run(call(app, "POST", "/invoke", b"{}"))
+    body = json.loads(data)
+    assert body["result"] == {"ok": True}
+    assert "loading weights" in body["logs"]
+    assert "bad" not in body["logs"]
