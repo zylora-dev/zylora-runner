@@ -66,10 +66,16 @@ def safe_extract(data: bytes, dest: Path) -> None:
 
 
 def install_requirements(app_dir: Path) -> None:
-    req = app_dir / "requirements.txt"
-    if not req.is_file():
-        return
-    log("installing requirements.txt")
+    """Install ``ZY_PIP_PACKAGES`` (newline separated, from the engine) or the bundle's requirements.txt."""
+    packages = os.environ.get("ZY_PIP_PACKAGES", "")
+    if packages.strip():
+        req = Path(os.environ.get("ZY_REQUIREMENTS_FILE", "/tmp/zy-requirements.txt"))  # noqa: S108
+        req.write_text(packages.strip() + "\n", encoding="utf-8")
+    else:
+        req = app_dir / "requirements.txt"
+        if not req.is_file():
+            return
+    log("installing python packages")
     env = dict(os.environ)
     cache = env.get("PIP_CACHE_DIR") or ("/var/cache/zy-pip" if Path("/var/cache/zy-pip").exists() else "")
     if cache:

@@ -189,6 +189,65 @@ def _authorized(scope: dict[str, Any], token: str) -> bool:
     return hmac.compare_digest(supplied[len(prefix) :].strip().encode(), token.encode())
 
 
+# ── Argument dispatch ─────────────────────────────────────────────────────────
+#
+# The SDK builds the request body from the call (`zylora.fn(...)(...).remote(*args, **kwargs)`):
+#   no args            -> null
+#   one positional     -> that value
+#   several positional -> a JSON list
+#   keyword only       -> a JSON object of the keywords
+#   both               -> {"args": [...], "kwargs": {...}}
+# A handler may also simply take the whole payload as its single parameter (`def predict(payload)`).
+
+
+def split_payload(fn: Callable[..., Any], payload: Any) -> tuple[tuple, dict]:  # noqa: ANN401
+    """Decide how to call ``fn`` for a request body. Returns ``(args, kwargs)``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return (() if payload is None else (payload,)), {}
+    params = list(sig.parameters.values())
+    named = [p for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)]
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    has_var_kw = any(p.kind is p.VAR_KEYWORD for p in params)
+    has_var_pos = any(p.kind is p.VAR_POSITIONAL for p in params)
+
+    def accepts_none() -> bool:
+        return all(
+            p.default is not p.empty or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params
+        )
+
+    if payload is None:
+        return ((), {}) if accepts_none() else ((None,), {})
+    if isinstance(payload, dict):
+        if set(payload) == {"args", "kwargs"} and isinstance(payload["args"], list) and isinstance(
+            payload["kwargs"], dict
+        ):
+            return tuple(payload["args"]), dict(payload["kwargs"])
+        names = {p.name for p in named}
+        if payload and all(isinstance(k, str) for k in payload):
+            if has_var_kw or set(payload) <= names:
+                # A lone parameter that is not named by the keys receives the whole dict.
+                if not (len(positional) == 1 and not has_var_kw and set(payload) != {positional[0].name} and not set(payload) <= names):
+                    return (), dict(payload)
+        if not payload and accepts_none():
+            return (), {}
+        return (payload,), {}
+    if isinstance(payload, list) and len(positional) >= 2 and not has_var_pos and len(payload) <= len(positional):
+        return tuple(payload), {}
+    return (payload,), {}
+
+
+def _call_sync(fn: Callable[..., Any], payload: Any) -> Any:  # noqa: ANN401
+    args, kwargs = split_payload(fn, payload)
+    return fn(*args, **kwargs)
+
+
+async def call_user_fn(fn: Callable[..., Any], payload: Any) -> Any:  # noqa: ANN401
+    args, kwargs = split_payload(fn, payload)
+    return await fn(*args, **kwargs)
+
+
 # ── Invoke handlers ───────────────────────────────────────────────────────────
 
 
@@ -201,9 +260,9 @@ async def _handle_invoke(
     start = time.monotonic()
     try:
         if is_async:
-            result = await user_fn(payload)
+            result = await call_user_fn(user_fn, payload)
         else:
-            result = await asyncio.to_thread(user_fn, payload)
+            result = await asyncio.to_thread(_call_sync, user_fn, payload)
         duration_ms = round((time.monotonic() - start) * 1000, 2)
         try:
             body = json.dumps({"result": result, "duration_ms": duration_ms}).encode()
@@ -251,7 +310,8 @@ async def _handle_stream(
     )
 
     try:
-        gen = user_fn(payload) if is_async_gen else _sync_gen_to_async(user_fn, payload)
+        args, kwargs = split_payload(user_fn, payload)
+        gen = user_fn(*args, **kwargs) if is_async_gen else _sync_gen_to_async(user_fn, args, kwargs)
         async for chunk in gen:
             data = json.dumps(chunk) if not isinstance(chunk, str) else chunk
             await send(
@@ -279,10 +339,10 @@ async def _handle_stream(
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-async def _sync_gen_to_async(fn: Callable[..., Any], payload: Any) -> Any:  # noqa: ANN401
+async def _sync_gen_to_async(fn: Callable[..., Any], args: tuple, kwargs: dict) -> Any:  # noqa: ANN401
     """Run a sync generator in a thread and yield results asynchronously."""
     loop = asyncio.get_running_loop()
-    gen = await loop.run_in_executor(None, fn, payload)
+    gen = await loop.run_in_executor(None, lambda: fn(*args, **kwargs))
     sentinel = object()
     while True:
         item = await loop.run_in_executor(None, next, gen, sentinel)

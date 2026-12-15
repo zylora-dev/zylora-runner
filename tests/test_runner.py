@@ -178,3 +178,72 @@ def test_load_user_function_not_callable(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(tmp_path))
     with pytest.raises(BootstrapError):
         load_user_function("m3", "v")
+
+
+# ── argument dispatch (mirrors the SDK's _build_payload) ────────────────────────
+from zy_runner.server import split_payload  # noqa: E402
+
+
+def test_dispatch_keyword_arguments():
+    def f(audio_url, lang="en"):
+        return audio_url, lang
+
+    assert split_payload(f, {"audio_url": "x"}) == ((), {"audio_url": "x"})
+    assert split_payload(f, {"audio_url": "x", "lang": "fr"}) == ((), {"audio_url": "x", "lang": "fr"})
+
+
+def test_dispatch_single_payload_parameter_gets_whole_dict():
+    def predict(payload):
+        return payload
+
+    assert split_payload(predict, {"text": "hi"}) == (({"text": "hi"},), {})
+    assert split_payload(predict, {"payload": 1}) == ((), {"payload": 1})  # explicitly named
+    assert split_payload(predict, [1, 2]) == (([1, 2],), {})
+    assert split_payload(predict, "x") == (("x",), {})
+
+
+def test_dispatch_args_and_kwargs_envelope_and_lists():
+    def g(a, b, c=3):
+        return a + b + c
+
+    assert split_payload(g, {"args": [1, 2], "kwargs": {"c": 4}}) == ((1, 2), {"c": 4})
+    assert split_payload(g, [1, 2]) == ((1, 2), {})
+    assert split_payload(lambda x: x, [1, 2]) == (([1, 2],), {})  # single param keeps the list whole
+
+
+def test_dispatch_none_and_empty():
+    def noargs():
+        return 1
+
+    def needs(x):
+        return x
+
+    assert split_payload(noargs, None) == ((), {})
+    assert split_payload(noargs, {}) == ((), {})
+    assert split_payload(needs, None) == ((None,), {})
+
+
+def test_dispatch_var_kwargs():
+    def h(**kw):
+        return kw
+
+    assert split_payload(h, {"a": 1, "b": 2}) == ((), {"a": 1, "b": 2})
+
+
+def test_end_to_end_keyword_call():
+    def transcribe(audio_url, lang="en"):
+        return {"u": audio_url, "l": lang}
+
+    status, data = run(call(create_app(transcribe), "POST", "/invoke", b'{"audio_url": "http://a"}'))
+    assert status == 200 and json.loads(data)["result"] == {"u": "http://a", "l": "en"}
+
+
+def test_bootstrap_installs_zy_pip_packages_file(tmp_path, monkeypatch):
+    (tmp_path / "pk.py").write_text("def f(p):\n    return 1\n")
+    monkeypatch.setenv("ZY_APP_DIR", str(tmp_path))
+    monkeypatch.setenv("ZY_REQUIREMENTS_FILE", str(tmp_path / "req.txt"))
+    monkeypatch.setenv("ZY_PIP_PACKAGES", "definitely-not-a-real-package-zzz==9.9.9\n")
+    s = RunnerState()
+    run_bootstrap(s, "pk:f")
+    assert s.status == "failed" and "pip install failed" in s.error
+    assert (tmp_path / "req.txt").read_text().startswith("definitely-not-a-real-package")
