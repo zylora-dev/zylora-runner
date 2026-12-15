@@ -1,0 +1,56 @@
+name: CI
+
+# Tests the runner, checks the image builds and answers the runner contract, and publishes
+# ghcr.io/zylora-dev/zylora-runner on main. Zylora providers that pull images (RunPod) use it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest uvicorn msgpack
+      - run: pip install -e .
+      - run: python -m pytest -q tests
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t zylora/runner:ci .
+      - name: Smoke test the image
+        run: |
+          mkdir -p /tmp/app && printf 'def hello(p):\n    return {"echo": p}\n' > /tmp/app/selftest.py
+          docker run -d --name rn -p 18080:8080 -v /tmp/app:/app -e ZY_ENTRY=selftest:hello -e ZY_RUNTIME_TOKEN=tok zylora/runner:ci
+          for i in $(seq 1 30); do curl -fs localhost:18080/healthz && break; sleep 1; done
+          curl -fs -X POST localhost:18080/invoke -H 'Authorization: Bearer tok' -d '{"x":1}' | grep -q echo
+
+  publish:
+    needs: [test, image]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        run: |
+          img=ghcr.io/zylora-dev/zylora-runner
+          docker build -t "$img:sha-${GITHUB_SHA::12}" -t "$img:base" .
+          docker push "$img:sha-${GITHUB_SHA::12}"
+          docker push "$img:base"
