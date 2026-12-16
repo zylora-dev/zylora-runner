@@ -7,20 +7,24 @@ Driven by environment variables so the same image serves every function:
 * ``ZY_BUNDLE_SHA256``  — expected hex digest of the bundle (optional, verified when set)
 * ``ZY_APP_DIR``        — where the bundle is extracted (default ``/app``)
 * ``PIP_CACHE_DIR``     — shared wheel cache (default ``/var/cache/zy-pip`` if it exists)
+* ``ZYLORA_MODEL_FILES`` — JSON list of ``{path, url, sha256, size}`` to download into
+  ``ZYLORA_MODEL_DIR`` (default ``/models``) before the function is imported
 
 Every phase is reported through ``RunnerState`` so ``/healthz`` and the logs show where a
-cold start is (``downloading`` → ``installing`` → ``importing`` → ``ready``).
+cold start is (``downloading`` → ``downloading_model`` → ``installing`` → ``importing`` → ``ready``).
 """
 
 from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
 import tarfile
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from zy_runner.server import BootstrapError, RunnerState, load_user_function
@@ -65,6 +69,46 @@ def safe_extract(data: bytes, dest: Path) -> None:
         raise BootstrapError(f"Code bundle is not a valid tar archive: {exc}") from exc
 
 
+def download_file(entry: dict, root: Path) -> None:
+    """Fetch one model file into ``root``, verifying its checksum before it gets its name."""
+    name = str(entry.get("path", ""))
+    target = (root / name).resolve()
+    if root not in target.parents:
+        raise BootstrapError(f"Unsafe model file path: {name}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".part")
+    req = urllib.request.Request(entry["url"], headers={"User-Agent": "zy-runner"})
+    for attempt in range(3):
+        digest = hashlib.sha256()
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, open(partial, "wb") as out:  # noqa: S310
+                while chunk := resp.read(8 * 1024 * 1024):
+                    digest.update(chunk)
+                    out.write(chunk)
+        except OSError as exc:
+            if attempt == 2:
+                # The URL is signed: keep it out of the message.
+                raise BootstrapError(f"Failed to download model file {name}: {type(exc).__name__}") from None
+            continue
+        if digest.hexdigest() == entry.get("sha256"):
+            partial.replace(target)
+            return
+    raise BootstrapError(f"Model file {name} does not match its checksum")
+
+
+def download_model(listing: str, dest: Path) -> None:
+    try:
+        files = json.loads(listing)
+    except ValueError as exc:
+        raise BootstrapError("The model file list is not valid JSON") from exc
+    log(f"downloading {len(files)} model file(s)")
+    dest.mkdir(parents=True, exist_ok=True)
+    root = dest.resolve()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for future in [pool.submit(download_file, entry, root) for entry in files]:
+            future.result()
+
+
 def install_requirements(app_dir: Path) -> None:
     """Install ``ZY_PIP_PACKAGES`` (newline separated, from the engine) or the bundle's requirements.txt."""
     packages = os.environ.get("ZY_PIP_PACKAGES", "")
@@ -103,6 +147,10 @@ def run_bootstrap(state: RunnerState, entry: str) -> None:
             state.phase = "downloading"
             data = download_bundle(url, os.environ.get("ZY_BUNDLE_SHA256"))
             safe_extract(data, app_dir)
+        listing = os.environ.pop("ZYLORA_MODEL_FILES", "")
+        if listing:
+            state.phase = "downloading_model"
+            download_model(listing, Path(os.environ.get("ZYLORA_MODEL_DIR", "/models")))
         if str(app_dir) not in sys.path:
             sys.path.insert(0, str(app_dir))
         state.phase = "installing"

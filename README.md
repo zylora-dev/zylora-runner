@@ -27,3 +27,8 @@ docker build -t zylora/runner:base .
 ```
 
 MIT licensed.
+
+## Models
+
+When `ZYLORA_MODEL_FILES` is set (a function that names a model), the files are downloaded into
+`ZYLORA_MODEL_DIR` (default `/models`) and checked against their SHA-256 before your code is imported.
