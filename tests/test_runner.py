@@ -6,7 +6,7 @@ import tarfile
 
 import pytest
 
-from zy_runner.bootstrap import run_bootstrap, safe_extract
+from zy_runner.bootstrap import download_model, run_bootstrap, safe_extract
 from zy_runner.server import BootstrapError, RunnerState, create_app, load_user_function
 
 
@@ -266,3 +266,19 @@ def test_printed_output_is_returned_with_errors_and_results():
     assert body["result"] == {"ok": True}
     assert "loading weights" in body["logs"]
     assert "bad" not in body["logs"]
+
+
+def test_model_files_are_downloaded_and_checked(tmp_path):
+    content = b"weights" * 1000
+    source = tmp_path / "source.bin"
+    source.write_bytes(content)
+    entry = {"path": "sub/model.bin", "url": source.as_uri(), "sha256": hashlib.sha256(content).hexdigest()}
+    dest = tmp_path / "models"
+
+    download_model(json.dumps([entry]), dest)
+    assert (dest / "sub" / "model.bin").read_bytes() == content
+
+    for bad in ({**entry, "sha256": "0" * 64}, {**entry, "path": "../escape"}):
+        with pytest.raises(BootstrapError):
+            download_model(json.dumps([bad]), tmp_path / "other")
+    assert not (tmp_path / "escape").exists()
